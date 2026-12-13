@@ -74,7 +74,7 @@ public partial class MainWindow : Window
     readonly MappingExecutor taskbarExecutor;
     readonly MappingExecutor deckExecutor;
     readonly ArchiveWatcher archiveWatcher = new();
-    readonly BlockingCollection<(Mapping Map, string Input, bool ForceActiveWindow)> actionQueue = new(256);
+    readonly BlockingCollection<(Mapping Map, string Input, bool ForceActiveWindow, IntPtr? Window, Task? HookReturn)> actionQueue = new(256);
     readonly Task actionWorker;
     readonly BlockingCollection<(Mapping? Map, string Input)> dragActionQueue = [];
     readonly Task dragActionWorker;
@@ -237,7 +237,7 @@ public partial class MainWindow : Window
         OverlayService.Configure(
             DeckOverlayConfig,
             () => engine.HasCapturedPhysicalInput,
-            mapping => { try { if (!actionQueue.IsAddingCompleted) actionQueue.TryAdd((mapping, mapping.Input, true)); } catch (InvalidOperationException) { } },
+            mapping => { try { if (!actionQueue.IsAddingCompleted) actionQueue.TryAdd((mapping, mapping.Input, true, CaptureActionWindow(mapping, mapping.Input, true), null)); } catch (InvalidOperationException) { } },
             PersistDeckPanelPosition,
             PersistInputPanelPosition,
             HandleOverlayDeckLayoutChanged,
@@ -2753,7 +2753,7 @@ public partial class MainWindow : Window
             if (Kind is ActionKind.None or ActionKind.Disabled || string.IsNullOrWhiteSpace(Value))
                 return Kind == ActionKind.Disabled;
             var gestureMap = new Mapping { Input = source.Input, Layer = source.Layer, Kind = Kind, Value = Value };
-            if (!actionQueue.TryAdd((gestureMap, input, false)))
+            if (!actionQueue.TryAdd((gestureMap, input, false, CaptureActionWindow(gestureMap, input), InputEngine.CaptureCurrentHookReturnBarrier())))
                 Dispatcher.BeginInvoke(() => { LastInput.Text = "連続入力が多すぎるため一部を安全に破棄しました"; LastInput.Foreground = ThemeService.Brush("DangerBrush"); });
             else
                 RecordMappedAction(gestureMap, input);
@@ -2797,7 +2797,7 @@ public partial class MainWindow : Window
         }
         if (pressStart || pressEnd)
             return false;
-        if (!actionQueue.TryAdd((snapshot, input, false)))
+        if (!actionQueue.TryAdd((snapshot, input, false, CaptureActionWindow(snapshot, input), InputEngine.CaptureCurrentHookReturnBarrier())))
             Dispatcher.BeginInvoke(() => { LastInput.Text = "連続入力が多すぎるため一部を安全に破棄しました"; LastInput.Foreground = ThemeService.Brush("DangerBrush"); });
         else
         {
@@ -2827,11 +2827,13 @@ public partial class MainWindow : Window
             ?? appliedConfig.Profiles.FirstOrDefault();
         if (profile == null)
             return;
-        string foregroundProcess = profile.Mappings.Any(mapping => !string.IsNullOrWhiteSpace(mapping.Application))
+        var device = MouseModels.MouseLayer(layer) ? MouseProfile() : null;
+        var source = device == null || device == profile ? profile.Mappings.AsEnumerable() : profile.Mappings.Concat(device.Mappings);
+        string foregroundProcess = source.Any(mapping => !string.IsNullOrWhiteSpace(mapping.Application))
             ? ConditionMatcher.ForegroundProcessName()
             : "";
         activeLayerMappings[layer] = new LayerMappingSnapshot(
-            profile.Mappings
+            source
                 .Where(mapping => MappingApplicationMatches(mapping, foregroundProcess))
                 .Select(CloneMapping)
                 .ToArray());
@@ -2868,15 +2870,30 @@ public partial class MainWindow : Window
     }
     internal static bool IsTaskbarMappedInput(string input)
         => input.StartsWith("Taskbar+", StringComparison.OrdinalIgnoreCase);
+    IntPtr? CaptureActionWindow(Mapping map, string input, bool forceActive = false)
+    {
+        if (!MappingExecutor.TryGetRecordedAction(map, input, out var kind, out string value))
+            return null;
+        if (kind == ActionKind.Text || MappingExecutor.IsFocusedEdit(kind, value, map.Input))
+            return VirtualDesktopService.GetForegroundRootWindow();
+        var target = forceActive || IsTaskbarMappedInput(input)
+            ? WindowActionTarget.ActiveWindow : appliedConfig.WindowActionTarget;
+        if (kind is not (ActionKind.Key or ActionKind.Shortcut))
+            return null;
+        return InputEngine.IsWindowShortcut(value, target) || InputEngine.IsCloseShortcut(value)
+            ? WindowMonitorService.CaptureTarget(target) : null;
+    }
+
     void ProcessActions()
     {
-        foreach (var (Map, Input, ForceActiveWindow) in actionQueue.GetConsumingEnumerable())
+        foreach (var (Map, Input, ForceActiveWindow, Window, HookReturn) in actionQueue.GetConsumingEnumerable())
             try
             {
                 MappingExecutor selectedExecutor = ForceActiveWindow
                     ? deckExecutor
                     : IsTaskbarMappedInput(Input) ? taskbarExecutor : executor;
-                bool result = selectedExecutor.Execute(Map, Input, out var value);
+                HookReturn?.GetAwaiter().GetResult();
+                bool result = selectedExecutor.Execute(Map, Input, Window, out var value);
                 if (result)
                     Dispatcher.BeginInvoke(() => { LastInput.Text = LocalizationService.Text($"実行: {Map.Input} → {value}"); LastInput.Foreground = value.StartsWith("エラー:", StringComparison.Ordinal) ? ThemeService.Brush("DangerBrush") : ThemeService.Brush("AccentTextBrush"); });
             }
@@ -3065,7 +3082,7 @@ public partial class MainWindow : Window
             string prefix = input[..^1];
             if (TryGetLayerMappingSnapshot(input, out var layerSnapshot))
                 return layerSnapshot.Mappings.Any(x => MappingInterceptsInput(x) && x.Input.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-            return FindApplicableProfileMapping(null, x => MappingInterceptsInput(x) && x.Input.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) != null;
+            return FindApplicableProfileMapping(null, x => MappingInterceptsInput(x) && x.Input.StartsWith(prefix, StringComparison.OrdinalIgnoreCase), input) != null;
         }
         return MappingInterceptsInput(FindMapping(input));
     }
@@ -3083,7 +3100,7 @@ public partial class MainWindow : Window
             string prefix = input[..^1];
             if (TryGetLayerMappingSnapshot(input, out var layerSnapshot))
                 return layerSnapshot.Mappings.Any(x => x.Input.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && IsElevatedInputMapping(x));
-            return FindApplicableProfileMapping(null, x => x.Input.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && IsElevatedInputMapping(x)) != null;
+            return FindApplicableProfileMapping(null, x => x.Input.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && IsElevatedInputMapping(x), input) != null;
         }
         return IsElevatedInputMapping(FindMapping(input));
     }
@@ -3124,26 +3141,32 @@ public partial class MainWindow : Window
         var active = profiles.FirstOrDefault(x => x.Name == activeName) ?? profiles[0];
         return active.Mappings.LastOrDefault(x => (exactInput == null || x.Input.Equals(exactInput, StringComparison.OrdinalIgnoreCase)) && (predicate?.Invoke(x) ?? true));
     }
-    Mapping? FindApplicableProfileMapping(string? exactInput, Func<Mapping, bool>? predicate = null)
+    Mapping? FindApplicableProfileMapping(string? exactInput, Func<Mapping, bool>? predicate = null, string? layerQuery = null)
     {
         string? foregroundProcess = null;
-        var mappings = AppliedProfile.Mappings;
-        for (int index = mappings.Count - 1; index >= 0; index--)
+        var common = AppliedProfile;
+        var model = MouseModels.MouseInput(exactInput ?? layerQuery) ? MouseProfile() : null;
+        return (model != null && model != common ? Search(model.Mappings) : null) ?? Search(common.Mappings);
+
+        Mapping? Search(List<Mapping> mappings)
         {
-            var mapping = mappings[index];
-            if ((exactInput != null && !mapping.Input.Equals(exactInput, StringComparison.OrdinalIgnoreCase))
-                || !(predicate?.Invoke(mapping) ?? true))
-                continue;
-            if (string.IsNullOrWhiteSpace(mapping.Application))
-                return mapping;
-            if (foregroundProcess == null)
+            for (int index = mappings.Count - 1; index >= 0; index--)
             {
-                foregroundProcess = ConditionMatcher.ForegroundProcessName();
+                var mapping = mappings[index];
+                if ((exactInput != null && !mapping.Input.Equals(exactInput, StringComparison.OrdinalIgnoreCase))
+                    || !(predicate?.Invoke(mapping) ?? true))
+                    continue;
+                if (string.IsNullOrWhiteSpace(mapping.Application))
+                    return mapping;
+                if (foregroundProcess == null)
+                {
+                    foregroundProcess = ConditionMatcher.ForegroundProcessName();
+                }
+                if (MappingApplicationMatches(mapping, foregroundProcess))
+                    return mapping;
             }
-            if (MappingApplicationMatches(mapping, foregroundProcess))
-                return mapping;
+            return null;
         }
-        return null;
     }
     internal static bool MappingApplicationMatches(Mapping mapping, string foregroundProcess)
         => IsOwnProcess(foregroundProcess)

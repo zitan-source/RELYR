@@ -8,7 +8,16 @@ public interface IInputOutput
     {
     }
     void SendShortcut(string value);
+    void SendActiveWindowShortcut(string value) => SendShortcut(value);
+    void SendShortcut(string value, bool focusInput, IntPtr? capturedWindow)
+    {
+        if (focusInput)
+            SendActiveWindowShortcut(value);
+        else
+            SendShortcut(value);
+    }
     void SendText(string value);
+    void SendText(string value, IntPtr? capturedWindow) => SendText(value);
     void SendMouse(string value);
     void Launch(string value);
     void RunMacro(string name);
@@ -23,8 +32,17 @@ public sealed class SystemInputOutput(Func<string, MacroDefinition?> findMacro, 
     internal const string NewExplorerWindowAction = "RELYR:Launch:NewExplorerWindow";
     public void NeutralizeSourceKey(string input) => InputEngine.NeutralizePhysicalSourceKey(input);
     public void SendShortcut(string value)
+        => SendShortcut(value, getConfig?.Invoke()?.WindowActionTarget ?? WindowActionTarget.ActiveWindow);
+
+    public void SendActiveWindowShortcut(string value)
+        => SendShortcut(value, WindowActionTarget.ActiveWindow);
+
+    public void SendShortcut(string value, bool focusInput, IntPtr? capturedWindow)
+        => SendShortcut(value, focusInput ? WindowActionTarget.ActiveWindow
+            : getConfig?.Invoke()?.WindowActionTarget ?? WindowActionTarget.ActiveWindow, capturedWindow, focusInput);
+
+    void SendShortcut(string value, WindowActionTarget target, IntPtr? capturedWindow = null, bool focusInput = false)
     {
-        WindowActionTarget target = getConfig?.Invoke()?.WindowActionTarget ?? WindowActionTarget.ActiveWindow;
         using var helperInput = isElevatedInputHelper ? DeckIpcDiagnostics.BeginHelperInput(value, target) : null;
         try
         {
@@ -39,7 +57,7 @@ public sealed class SystemInputOutput(Func<string, MacroDefinition?> findMacro, 
                         throw new InvalidOperationException("RELYR UIへ操作を送信できません。");
                 }
                 else
-                    InputEngine.SendShortcut(value, useUsLayout?.Invoke() == true, target, getPreferredActiveWindow?.Invoke());
+                    InputEngine.SendShortcut(value, useUsLayout?.Invoke() == true, target, getPreferredActiveWindow?.Invoke(), capturedWindow, focusInput);
                 helperInput?.Complete();
                 return;
             }
@@ -54,7 +72,7 @@ public sealed class SystemInputOutput(Func<string, MacroDefinition?> findMacro, 
                 }
                 throw new InvalidOperationException("管理者入力ヘルパーに接続できません。");
             }
-            InputEngine.SendShortcut(value, useUsLayout?.Invoke() == true, target, getPreferredActiveWindow?.Invoke());
+            InputEngine.SendShortcut(value, useUsLayout?.Invoke() == true, target, getPreferredActiveWindow?.Invoke(), capturedWindow, focusInput);
             helperInput?.Complete();
         }
         catch (Exception error)
@@ -63,8 +81,13 @@ public sealed class SystemInputOutput(Func<string, MacroDefinition?> findMacro, 
             throw;
         }
     }
-    public void SendText(string value)
+    public void SendText(string value) => SendText(value, null);
+
+    public void SendText(string value, IntPtr? capturedWindow)
     {
+        if (capturedWindow is { } foreground
+            && (foreground == IntPtr.Zero || foreground != VirtualDesktopService.GetForegroundRootWindow()))
+            throw new InvalidOperationException("入力先のウィンドウが切り替わったため、Actionを中止しました。");
         if (ipcText != null)
         {
             if (ipcText(value))
@@ -155,7 +178,31 @@ public sealed class MappingExecutor(IInputOutput output)
         return true;
     }
 
+    internal static bool IsFocusedEdit(ActionKind kind, string value, string source)
+    {
+        if (kind is not (ActionKind.Key or ActionKind.Shortcut))
+            return false;
+        // Pointer-driven keyboard actions can deliberately operate on the
+        // window under the pointer. Keyboard editing follows its input focus.
+        if (MouseModels.MouseInput(source))
+            return false;
+        string key = value.Trim().ToUpperInvariant();
+        if (key is "ENTER" or "RETURN" or "NUMPADENTER" or "LEFT" or "RIGHT" or "UP" or "DOWN"
+            or "HOME" or "END" or "PAGEUP" or "PAGEDOWN" or "BACK" or "BACKSPACE" or "DELETE" or "TAB"
+            or "SPACE" or "INSERT" or "ESC" or "ESCAPE")
+            return true;
+        if (kind == ActionKind.Key && key.Length == 1)
+            return true;
+        return InputEngine.IsEditingShortcut(value);
+    }
+
+    void ReplayShortPress(string input, IntPtr? capturedWindow)
+        => output.SendShortcut(input, IsFocusedEdit(ActionKind.Key, input, input), capturedWindow);
+
     public bool Execute(Mapping map, string eventName, out string executedValue)
+        => Execute(map, eventName, null, out executedValue);
+
+    internal bool Execute(Mapping map, string eventName, IntPtr? capturedWindow, out string executedValue)
     {
         bool longPress = eventName.EndsWith(":Long", StringComparison.OrdinalIgnoreCase);
         bool dragStart = eventName.EndsWith(":DragStart", StringComparison.OrdinalIgnoreCase);
@@ -184,7 +231,7 @@ public sealed class MappingExecutor(IInputOutput output)
             if (!longPress && !dragStart && !dragEnd && map.Layer == "通常" && !string.IsNullOrWhiteSpace(map.LongPressValue))
             {
                 executedValue = map.Input;
-                output.SendShortcut(map.Input);
+                ReplayShortPress(map.Input, capturedWindow);
                 return true;
             }
             return false;
@@ -198,7 +245,7 @@ public sealed class MappingExecutor(IInputOutput output)
             if (map.Layer == "通常")
             {
                 string original = map.Input;
-                output.SendShortcut(original);
+                ReplayShortPress(original, capturedWindow);
                 executedValue = original;
                 return true;
             }
@@ -217,10 +264,10 @@ public sealed class MappingExecutor(IInputOutput output)
             {
                 case ActionKind.Key:
                 case ActionKind.Shortcut:
-                    output.SendShortcut(executedValue);
+                    output.SendShortcut(executedValue, IsFocusedEdit(kind, executedValue, map.Input), capturedWindow);
                     break;
                 case ActionKind.Text:
-                    output.SendText(executedValue);
+                    output.SendText(executedValue, capturedWindow);
                     break;
                 case ActionKind.Mouse:
                     output.SendMouse(executedValue);

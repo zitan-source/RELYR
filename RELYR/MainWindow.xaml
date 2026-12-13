@@ -1003,6 +1003,7 @@
            <ScrollViewer x:Name="LayerNavigationScrollViewer" Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Hidden">
             <StackPanel x:Name="LayerNavigationScrollContent">
              <StackPanel x:Name="LayerNavigationHost"/>
+             <Button Content="このプロファイルを使うマウス" Click="ChooseMouseModel_Click" Margin="0,0,0,4"/>
              <Grid x:Name="MousePanel" Width="190" Height="390" HorizontalAlignment="Center">
              <Canvas x:Name="MouseCanvas" Width="190" Height="390" ClipToBounds="False" PreviewMouseDown="MouseCanvas_PreviewMouseDown">
                <Border x:Name="MouseBody" Canvas.Left="0" Canvas.Top="0" Width="190" Height="390" CornerRadius="{StaticResource SurfaceCornerRadius}" BorderBrush="{DynamicResource SubtleBorderBrush}" Background="Transparent" BorderThickness="1" Effect="{x:Null}"/>

@@ -406,6 +406,30 @@ public sealed partial class InputEngine : IDisposable
         }
         int vk = (int)d.vkCode;
         string key = HookKeyName(vk, d.scanCode, UseUsLayout, TreatF13AsCapsLock);
+        if (spaceReplayOwnsUp && key == "Space")
+        {
+            if (up)
+            {
+                held.Remove(vk);
+                spaceReplayOwnsUp = false;
+            }
+            return (IntPtr)1;
+        }
+        if (keyboardReplayRunning)
+        {
+            if (down)
+                held.Add(vk);
+            else
+                held.Remove(vk);
+            if (down && EmergencyHeld(vk))
+            {
+                StopAndRelease();
+                Detected?.Invoke("緊急停止");
+            }
+            else
+                QueueKeyboardReplay(d, up);
+            return (IntPtr)1;
+        }
         bool currentLayerRelease = deferredLayer != null && up && (key.Equals(deferredLayer, StringComparison.OrdinalIgnoreCase) || IsLayerRelease(deferredLayer, vk, d.scanCode, true));
         if (!currentLayerRelease)
         {
@@ -454,12 +478,15 @@ public sealed partial class InputEngine : IDisposable
         if (deferredLayer is null && down && (hasKeyboardLayerMappings || reliableCapsLayer || (key == "Space" && SpaceHoldRepeatEnabled)))
         {
             deferredLayer = key;
+            taskbarSpaceTap = key == "Space" && QualifyInput?.Invoke(key) == "Taskbar+Space"
+                && HasMapping?.Invoke("Taskbar+Space") == true;
+            spacePressTick = Environment.TickCount64;
             HookDiagnosticsTrace.Record(HookDiagnosticStage.KeyboardLayerStarted, keyboardHook: keyboardHook, mouseHook: mouseHook, value1: vk);
             LayerStarted?.Invoke(key);
             ArmLayerSafety();
             layerUsed = false;
             layerRepeatActive = false;
-            if (key == "Space" && SpaceHoldRepeatEnabled && Environment.TickCount64 - lastSpaceTapTick <= 500)
+            if (key == "Space" && !taskbarSpaceTap && SpaceHoldRepeatEnabled && Environment.TickCount64 - lastSpaceTapTick <= 500)
             {
                 lastSpaceTapTick = 0;
                 int generation = Interlocked.Increment(ref layerRepeatGeneration);
@@ -491,6 +518,25 @@ public sealed partial class InputEngine : IDisposable
         bool layerChord = deferredLayer != null && !layerRepeatActive;
         string? pendingInput = PendingLayerInput(key);
         string input = pendingInput ?? (layerChord ? deferredLayer + "+" + key : QualifyInput?.Invoke(key) ?? key);
+        if (deferredLayer == "Space" && !layerUsed && layerChord && down
+            && (IsTypingKey(vk) && IsFastTypingRollover() || IsTypingOrEditingKey(vk) && HasMapping?.Invoke(input) != true))
+        {
+            CancelLayerRepeat();
+            CancelLayerSafety();
+            deferredLayer = null;
+            taskbarSpaceTap = false;
+            spaceReplayOwnsUp = true;
+            lastSpaceTapTick = 0;
+            lastTypingKeyTick = Environment.TickCount64;
+            LayerEnded?.Invoke("Space");
+            var space = new KBDLLHOOKSTRUCT { vkCode = 0x20, scanCode = 0x39 };
+            QueueKeyboardReplay(space, false);
+            QueueKeyboardReplay(space, true);
+            QueueKeyboardReplay(d, false);
+            return (IntPtr)1;
+        }
+        if (down && !layerChord && IsTypingKey(vk) && HasMapping?.Invoke(input) != true)
+            lastTypingKeyTick = Environment.TickCount64;
         if (deferredLayer != null && !layerRepeatActive && down && HasMapping?.Invoke(input) == true)
         {
             layerUsed = true;
@@ -519,13 +565,16 @@ public sealed partial class InputEngine : IDisposable
             // Space is a layer source and never a direct assignment source. An
             // old/stale bare-Space mapping must not turn a normal tap into an
             // Action (especially a Deck overlay); always replay native Space.
-            if (!MustReplayNativeLayerTap(releasedLayer) && HasMapping?.Invoke(releasedLayer) == true)
+            if (releasedLayer == "Space" && taskbarSpaceTap)
+                InputReceived?.Invoke("Taskbar+Space");
+            else if (!MustReplayNativeLayerTap(releasedLayer) && HasMapping?.Invoke(releasedLayer) == true)
                 InputReceived?.Invoke(releasedLayer);
             else
                 _ = Task.Run(() => SendShortcut(releasedLayer));
-            if (releasedLayer == "Space")
+            if (releasedLayer == "Space" && !taskbarSpaceTap)
                 lastSpaceTapTick = Environment.TickCount64;
         }
+        taskbarSpaceTap = false;
         deferredLayer = null;
         layerUsed = false;
         LayerEnded?.Invoke(releasedLayer);
@@ -636,6 +685,8 @@ public sealed partial class InputEngine : IDisposable
         }
         if (msg is 0x201 or 0x202 or 0x204 or 0x205 or 0x207 or 0x208 or 0x20B or 0x20C)
             Interlocked.Increment(ref lowLevelMouseTransitions);
+        if (TryLeaveOverlappingMouseReleaseForRawInput(msg, d.mouseData))
+            return (IntPtr)1;
         if (ObservePhysicalMouseTransition(msg, d.mouseData))
             return (IntPtr)1;
         if (OverlayService.TryDismissFullScreenMouse(msg, d.pt.x, d.pt.y))
@@ -726,6 +777,7 @@ public sealed partial class InputEngine : IDisposable
         };
         if (name == null)
             return Next(n, w, l);
+        MouseExecutionModel = GetCorrelatedMouseModel(name, msg is not (0x202 or 0x205 or 0x208 or 0x20C), d.time);
         bool buttonDown = msg is 0x201 or 0x204 or 0x207 or 0x20B, buttonUp = msg is 0x202 or 0x205 or 0x208 or 0x20C;
         bool rawDown = buttonDown || msg is 0x20A or 0x20E, rawUp = buttonUp;
         bool currentLayerRelease = deferredLayer != null && buttonUp && name.Equals(deferredLayer, StringComparison.OrdinalIgnoreCase);
@@ -741,6 +793,8 @@ public sealed partial class InputEngine : IDisposable
             Detected?.Invoke(name + (rawDown ? " Down" : rawUp ? " Up" : ""));
             return Next(n, w, l);
         }
+        if (buttonDown && name.Equals(deferredLayer, StringComparison.OrdinalIgnoreCase))
+            return (IntPtr)1;
         if ((nativeRightLayerDrag || nativeRightLayerDragStarting) && !currentLayerRelease)
         {
             string rightLayerInput = "MouseRight+" + name;
@@ -870,7 +924,7 @@ public sealed partial class InputEngine : IDisposable
         LayerEnded?.Invoke(releasedLayer);
     }
 
-    void ObserveRawMouseButtonDown(string physicalInput)
+    void ObserveRawMouseButtonDown(string physicalInput, IntPtr device = default)
     {
         int button = MouseButtonNumber(physicalInput);
         if (button == 0)
@@ -878,20 +932,44 @@ public sealed partial class InputEngine : IDisposable
         Interlocked.Or(ref physicalMouseButtonsDownMask, 1 << (button - 1));
         lock (stateLock)
         {
+            if (device != IntPtr.Zero)
+            {
+                var owners = rawMouseButtonDevices[button];
+                if (owners.Count == 0)
+                    rawMouseButtonOwner[button] = device;
+                if (owners.Add(device) && owners.Count > 1)
+                    return;
+            }
             lowLevelMouseUpsPendingRaw[button] = 0;
             rawMouseUpsAwaitingLowLevel[button] = 0;
         }
     }
 
-    void ReconcileRawMouseButtonUp(string physicalInput)
+    void ReconcileRawMouseButtonUp(string physicalInput, IntPtr device = default)
     {
         int rawButton = MouseButtonNumber(physicalInput);
         HookDiagnosticsTrace.Record(HookDiagnosticStage.RawReconcileStarted, keyboardHook: keyboardHook, mouseHook: mouseHook, value1: rawButton);
-        if (rawButton != 0)
-            Interlocked.And(ref physicalMouseButtonsDownMask, ~(1 << (rawButton - 1)));
         lock (stateLock)
         {
             int button = rawButton;
+            if (button != 0 && device != IntPtr.Zero)
+            {
+                var devices = rawMouseButtonDevices[button];
+                devices.Remove(device);
+                if (rawMouseButtonOwner[button] != IntPtr.Zero && rawMouseButtonOwner[button] != device)
+                    return;
+                rawMouseButtonOwner[button] = IntPtr.Zero;
+                if (devices.Count > 0)
+                {
+                    // The owner is released, but another mouse still holds
+                    // its matching physical button.
+                    rawMouseButtonOwner[button] = devices.First();
+                }
+                if (mouseModels.TryGetValue(device, out var model))
+                    MouseExecutionModel = model;
+            }
+            if (button != 0 && rawMouseButtonDevices[button].Count == 0)
+                Interlocked.And(ref physicalMouseButtonsDownMask, ~(1 << (button - 1)));
             if (button != 0 && lowLevelMouseUpsPendingRaw[button] > 0)
             {
                 lowLevelMouseUpsPendingRaw[button]--;
@@ -929,11 +1007,11 @@ public sealed partial class InputEngine : IDisposable
         }
     }
 
-    internal void ReconcileRawMouseButtonUpForTest(string physicalInput)
-        => ReconcileRawMouseButtonUp(physicalInput);
+    internal void ReconcileRawMouseButtonUpForTest(string physicalInput, IntPtr device = default)
+        => ReconcileRawMouseButtonUp(physicalInput, device);
 
-    internal void ObserveRawMouseButtonDownForTest(string physicalInput)
-        => ObserveRawMouseButtonDown(physicalInput);
+    internal void ObserveRawMouseButtonDownForTest(string physicalInput, IntPtr device = default)
+        => ObserveRawMouseButtonDown(physicalInput, device);
 
     static int MouseButtonNumber(string physicalInput) => physicalInput.ToUpperInvariant() switch
     {
@@ -1575,6 +1653,7 @@ public sealed partial class InputEngine : IDisposable
     internal void ExpireLayerForTest() => layerSafetyExpired = true;
     void ResetCapturedState(bool release, bool clearGestureSuppressions = false)
     {
+        taskbarSpaceTap = false;
         string? releasedLayer;
         string[] endedInputs;
         bool endNativeRightDrag;

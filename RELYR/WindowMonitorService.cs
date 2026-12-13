@@ -326,12 +326,15 @@ internal static class WindowMonitorService
         VirtualDesktopService.ActivateWindow(window);
     }
 
-    static IntPtr ValidateTarget(IntPtr window)
+    internal static IntPtr ValidateTarget(IntPtr window)
     {
         if (!IsUsableWindow(window))
             throw new InvalidOperationException("操作対象のウィンドウがなくなりました。");
         return window;
     }
+
+    internal static IntPtr CaptureTarget(WindowActionTarget target)
+        => target == WindowActionTarget.WindowUnderCursor ? RootWindowUnderCursor() : VirtualDesktopService.GetForegroundRootWindow();
 
     static IntPtr RootWindowUnderCursor()
     {

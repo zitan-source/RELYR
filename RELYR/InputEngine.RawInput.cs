@@ -5,12 +5,18 @@ namespace RELYR;
 
 public sealed partial class InputEngine
 {
+    readonly Dictionary<IntPtr, string?> mouseModels = new();
+    internal volatile string? ActiveMouseModel;
     const int WmInput = 0x00FF;
     const uint RidInput = 0x10000003;
     const uint RidevInputSink = 0x00000100;
 
     HwndSource CreateRawMouseInputSource()
     {
+        ResetRawMouseDevices();
+        companionButtons.Clear();
+        mouseModels.Clear();
+        ActiveMouseModel = null;
         var parameters = new HwndSourceParameters("RELYR raw mouse release monitor")
         {
             ParentWindow = new IntPtr(-3), // HWND_MESSAGE
@@ -22,7 +28,7 @@ public sealed partial class InputEngine
         source.AddHook(RawMouseWindowProc);
         var devices = new[]
         {
-            new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x02, dwFlags = RidevInputSink, hwndTarget = source.Handle },
+            new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x02, dwFlags = RidevInputSink | 0x2000, hwndTarget = source.Handle },
             new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x06, dwFlags = RidevInputSink, hwndTarget = source.Handle }
         };
         if (!RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
@@ -31,11 +37,21 @@ public sealed partial class InputEngine
             source.Dispose();
             throw new System.ComponentModel.Win32Exception(error);
         }
+        DiscoverCompanionButtons(source.Handle);
         return source;
     }
 
     IntPtr RawMouseWindowProc(IntPtr window, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (message == 0x00FE) // WM_INPUT_DEVICE_CHANGE
+        {
+            if (wParam.ToInt64() == 2) ReconcileRemovedMouse(lParam);
+            singleMouseModel = MouseModels.Connected().Take(2).ToArray() is [var only] ? only : null;
+            mouseModels.Remove(lParam);
+            if (wParam.ToInt64() == 2) companionButtons.Remove(lParam);
+            DiscoverCompanionButtons(window);
+            ActiveMouseModel = null;
+        }
         if (message != WmInput)
             return IntPtr.Zero;
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -96,10 +112,16 @@ public sealed partial class InputEngine
                 ObserveRawHookTransition(true);
                 return IntPtr.Zero;
             }
+            if (header.dwType == 2)
+                ProcessCompanionReport(header.hDevice, IntPtr.Add(buffer, (int)headerSize), copied - headerSize);
             if (header.dwType != 0)
                 return IntPtr.Zero;
+            if (!mouseModels.TryGetValue(header.hDevice, out var model))
+                mouseModels[header.hDevice] = model = MouseModels.Identify(header.hDevice);
+            ActiveMouseModel = model;
             IntPtr mouse = IntPtr.Add(buffer, checked((int)headerSize));
             ushort flags = unchecked((ushort)Marshal.ReadInt16(mouse, 4));
+            ObserveRawMouseModel(header.hDevice, model, flags, Marshal.ReadInt16(mouse, 6));
             int transitions = 0;
             foreach (ushort flag in new ushort[] { 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200 })
                 if ((flags & flag) != 0)
@@ -109,16 +131,16 @@ public sealed partial class InputEngine
                 HookDiagnosticsTrace.Record(HookDiagnosticStage.RawMouseTransition, keyboardHook: keyboardHook, mouseHook: mouseHook, value1: flags, value2: transitions);
                 ObserveRawHookTransition(false, transitions);
             }
-            if ((flags & 0x0001) != 0) ObserveRawMouseButtonDown("MouseLeft");
-            if ((flags & 0x0004) != 0) ObserveRawMouseButtonDown("MouseRight");
-            if ((flags & 0x0010) != 0) ObserveRawMouseButtonDown("MouseMiddle");
-            if ((flags & 0x0040) != 0) ObserveRawMouseButtonDown("MouseBack");
-            if ((flags & 0x0100) != 0) ObserveRawMouseButtonDown("MouseForward");
-            if ((flags & 0x0002) != 0) ReconcileRawMouseButtonUp("MouseLeft");
-            if ((flags & 0x0008) != 0) ReconcileRawMouseButtonUp("MouseRight");
-            if ((flags & 0x0020) != 0) ReconcileRawMouseButtonUp("MouseMiddle");
-            if ((flags & 0x0080) != 0) ReconcileRawMouseButtonUp("MouseBack");
-            if ((flags & 0x0200) != 0) ReconcileRawMouseButtonUp("MouseForward");
+            if ((flags & 0x0001) != 0) ObserveRawMouseButtonDown("MouseLeft", header.hDevice);
+            if ((flags & 0x0004) != 0) ObserveRawMouseButtonDown("MouseRight", header.hDevice);
+            if ((flags & 0x0010) != 0) ObserveRawMouseButtonDown("MouseMiddle", header.hDevice);
+            if ((flags & 0x0040) != 0) ObserveRawMouseButtonDown("MouseBack", header.hDevice);
+            if ((flags & 0x0100) != 0) ObserveRawMouseButtonDown("MouseForward", header.hDevice);
+            if ((flags & 0x0002) != 0) ReconcileRawMouseButtonUp("MouseLeft", header.hDevice);
+            if ((flags & 0x0008) != 0) ReconcileRawMouseButtonUp("MouseRight", header.hDevice);
+            if ((flags & 0x0020) != 0) ReconcileRawMouseButtonUp("MouseMiddle", header.hDevice);
+            if ((flags & 0x0080) != 0) ReconcileRawMouseButtonUp("MouseBack", header.hDevice);
+            if ((flags & 0x0200) != 0) ReconcileRawMouseButtonUp("MouseForward", header.hDevice);
             HookDiagnosticsTrace.Record(HookDiagnosticStage.RawInputReconciled, keyboardHook: keyboardHook, mouseHook: mouseHook, value1: flags, value2: transitions);
         }
         finally { Marshal.FreeHGlobal(buffer); }

@@ -21,7 +21,8 @@ internal static class InputAssignmentPolicy
     internal static bool IsImpulseInput(string? input)
     {
         string value = BaseInput(input);
-        return value.Equals("WheelUp", StringComparison.OrdinalIgnoreCase)
+        return value.StartsWith("HidButton/", StringComparison.Ordinal)
+            || value.Equals("WheelUp", StringComparison.OrdinalIgnoreCase)
             || value.Equals("WheelDown", StringComparison.OrdinalIgnoreCase)
             || value.Equals("TiltLeft", StringComparison.OrdinalIgnoreCase)
             || value.Equals("TiltRight", StringComparison.OrdinalIgnoreCase);

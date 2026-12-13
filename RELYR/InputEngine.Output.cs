@@ -9,7 +9,7 @@ namespace RELYR;
 /// </summary>
 public sealed partial class InputEngine
 {
-    public static void SendShortcut(string value, bool useUsLayout = false, WindowActionTarget windowTarget = WindowActionTarget.ActiveWindow, IntPtr? preferredActiveWindow = null)
+    public static void SendShortcut(string value, bool useUsLayout = false, WindowActionTarget windowTarget = WindowActionTarget.ActiveWindow, IntPtr? preferredActiveWindow = null, IntPtr? capturedWindow = null, bool requireForeground = false)
     {
         if (SystemControlService.TryExecute(value))
             return;
@@ -17,7 +17,7 @@ public sealed partial class InputEngine
             return;
         if (OverlayService.TryShow(value))
             return;
-        if (TryDispatchWindowAction(value, windowTarget, preferredActiveWindow))
+        if (TryDispatchWindowAction(value, windowTarget, preferredActiveWindow, capturedWindow))
             return;
         value = ResolveShortcutAlias(value);
         if (IsLockWorkStationShortcut(value))
@@ -68,6 +68,9 @@ public sealed partial class InputEngine
             // SendInput is delivered to the foreground queue. For cursor-targeted
             // shortcuts (including Ctrl+wheel zoom), activate the resolved window
             // immediately before injection and fail closed if activation is denied.
+            if ((requireForeground || windowTarget == WindowActionTarget.ActiveWindow) && capturedWindow is { } foreground
+                && (foreground == IntPtr.Zero || foreground != VirtualDesktopService.GetForegroundRootWindow()))
+                throw new InvalidOperationException("入力先のウィンドウが切り替わったため、Actionを中止しました。");
             if (windowTarget == WindowActionTarget.WindowUnderCursor)
                 WindowMonitorService.ActivateShortcutTargetUnderCursor(preferredActiveWindow);
             if (mouse?.StartsWith("Wheel", StringComparison.OrdinalIgnoreCase) == true || mouse?.StartsWith("Tilt", StringComparison.OrdinalIgnoreCase) == true)
@@ -82,8 +85,9 @@ public sealed partial class InputEngine
             {
                 foreach (var c in codes)
                 {
-                    if (SendKey(c, false))
-                        pressed.Add(c);
+                    if (!SendKey(c, false))
+                        throw new InvalidOperationException("キーを送信できなかったため、Actionを中止しました。");
+                    pressed.Add(c);
                 }
                 if (mouse != null)
                     SendMouse(mouse);
@@ -91,35 +95,35 @@ public sealed partial class InputEngine
             finally { foreach (var c in pressed.AsEnumerable().Reverse()) SendKeyUpWithRetry(c); }
         }
     }
-    static bool TryDispatchWindowAction(string value, WindowActionTarget target, IntPtr? preferredActiveWindow)
+    static bool TryDispatchWindowAction(string value, WindowActionTarget target, IntPtr? preferredActiveWindow, IntPtr? capturedWindow, bool classifyOnly = false)
     {
         // 旧版の定番アクションは実際のショートカット文字列で保存されている。
         // カーソル下を選んだ場合は、既存の割り当ても現在の対象設定に従わせる。
         if (target == WindowActionTarget.WindowUnderCursor)
         {
-            if (ShortcutMatches(value, "Alt", "F4"))
+            if (IsCloseShortcut(value))
             {
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.Close);
+                Dispatch(WindowMonitorService.Close);
                 return true;
             }
             if (ShortcutMatches(value, "Win", "Left"))
             {
-                QueueWindowAction(target, preferredActiveWindow, window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Left));
+                Dispatch(window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Left));
                 return true;
             }
             if (ShortcutMatches(value, "Win", "Right"))
             {
-                QueueWindowAction(target, preferredActiveWindow, window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Right));
+                Dispatch(window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Right));
                 return true;
             }
             if (ShortcutMatches(value, "Win", "Up"))
             {
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.Maximize);
+                Dispatch(WindowMonitorService.Maximize);
                 return true;
             }
             if (ShortcutMatches(value, "Win", "Down"))
             {
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.RestoreOrMinimize);
+                Dispatch(WindowMonitorService.RestoreOrMinimize);
                 return true;
             }
         }
@@ -127,32 +131,32 @@ public sealed partial class InputEngine
         switch (value.ToUpperInvariant())
         {
             case "CLOSEACTIVEWINDOW":
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.Close);
+                Dispatch(WindowMonitorService.Close);
                 return true;
             case "MOVEWINDOWDESKTOPRIGHT":
-                QueueWindowMove(1, target, preferredActiveWindow);
+                Dispatch(window => MoveWindowToAdjacentDesktop(window, 1));
                 return true;
             case "MOVEWINDOWDESKTOPLEFT":
-                QueueWindowMove(-1, target, preferredActiveWindow);
+                Dispatch(window => MoveWindowToAdjacentDesktop(window, -1));
                 return true;
             case "TOGGLEMAXIMIZEUNDERCURSOR":
             case "TOGGLEMAXIMIZEWINDOW":
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.ToggleMaximize);
+                Dispatch(WindowMonitorService.ToggleMaximize);
                 return true;
             case "MAXIMIZEWINDOW":
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.Maximize);
+                Dispatch(WindowMonitorService.Maximize);
                 return true;
             case "RESTOREORMINIMIZEWINDOW":
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.RestoreOrMinimize);
+                Dispatch(WindowMonitorService.RestoreOrMinimize);
                 return true;
             case "MINIMIZEACTIVEWINDOW":
-                QueueWindowAction(target, preferredActiveWindow, WindowMonitorService.Minimize);
+                Dispatch(WindowMonitorService.Minimize);
                 return true;
             case "SNAPWINDOWLEFT":
-                QueueWindowAction(target, preferredActiveWindow, window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Left));
+                Dispatch(window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Left));
                 return true;
             case "SNAPWINDOWRIGHT":
-                QueueWindowAction(target, preferredActiveWindow, window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Right));
+                Dispatch(window => WindowMonitorService.Snap(window, WindowMonitorService.Direction.Right));
                 return true;
         }
 
@@ -160,10 +164,41 @@ public sealed partial class InputEngine
         if (value.StartsWith(monitorActionPrefix, StringComparison.OrdinalIgnoreCase)
            && Enum.TryParse<WindowMonitorService.Direction>(value[monitorActionPrefix.Length..], true, out var direction))
         {
-            QueueWindowAction(target, preferredActiveWindow, window => WindowMonitorService.Move(window, direction));
+            Dispatch(window => WindowMonitorService.Move(window, direction));
             return true;
         }
         return false;
+
+        void Dispatch(Action<IntPtr> action)
+        {
+            if (!classifyOnly)
+                QueueWindowAction(target, preferredActiveWindow, capturedWindow, action);
+        }
+    }
+
+    internal static bool IsCloseShortcut(string value) => ShortcutMatches(value, "Alt", "F4");
+
+    internal static bool IsWindowShortcut(string value, WindowActionTarget target)
+        => TryDispatchWindowAction(value, target, null, null, classifyOnly: true);
+
+    internal static bool IsEditingShortcut(string value)
+    {
+        string[] keys = SplitShortcut(value);
+        if (keys.Length < 2 || keys.Any(key => key.Contains("Alt", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Win", StringComparison.OrdinalIgnoreCase)))
+            return false;
+        string[] main = keys.Where(key => !key.EndsWith("Ctrl", StringComparison.OrdinalIgnoreCase)
+            && !key.EndsWith("Shift", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (main.Length != 1)
+            return false;
+        bool ctrl = keys.Any(key => key.EndsWith("Ctrl", StringComparison.OrdinalIgnoreCase));
+        return main[0].ToUpperInvariant() switch
+        {
+            "A" or "C" or "V" or "X" or "Y" or "Z" => ctrl,
+            "LEFT" or "RIGHT" or "UP" or "DOWN" or "HOME" or "END" or "PAGEUP" or "PAGEDOWN"
+                or "BACK" or "BACKSPACE" or "DELETE" or "INSERT" or "ENTER" or "RETURN" or "NUMPADENTER" => true,
+            _ => false
+        };
     }
     static string ResolveShortcutAlias(string value)
     {
@@ -359,16 +394,18 @@ public sealed partial class InputEngine
         }
         finally { ImmReleaseContext(window, context); }
     }
-    static void QueueWindowMove(int offset, WindowActionTarget target, IntPtr? preferredActiveWindow)
+    static void MoveWindowToAdjacentDesktop(IntPtr window, int offset)
     {
-        IntPtr window = WindowMonitorService.ResolveTarget(target, preferredActiveWindow);
-        QueueDesktopAction(() => { VirtualDesktopAccessor.MoveWindowAndFollow(window, offset); _ = Task.Run(async () => { await Task.Delay(350); VirtualDesktopService.ActivateWindow(window); }); });
+        WindowMonitorService.ValidateTarget(window);
+        VirtualDesktopAccessor.MoveWindowAndFollow(window, offset);
+        _ = Task.Run(async () => { await Task.Delay(350); VirtualDesktopService.ActivateWindow(window); });
     }
-    static void QueueWindowAction(WindowActionTarget target, IntPtr? preferredActiveWindow, Action<IntPtr> action)
+    static void QueueWindowAction(WindowActionTarget target, IntPtr? preferredActiveWindow, IntPtr? capturedWindow, Action<IntPtr> action)
     {
         // フック処理中のカーソル位置を確定する。バックグラウンド処理を待つ間に
         // カーソルや前面ウィンドウが変わっても、別のウィンドウへ誤送信しない。
-        IntPtr window = WindowMonitorService.ResolveTarget(target, preferredActiveWindow);
+        IntPtr window = capturedWindow is { } snapshot ? WindowMonitorService.ValidateTarget(snapshot)
+            : WindowMonitorService.ResolveTarget(target, preferredActiveWindow);
         QueueDesktopAction(() => action(window));
     }
     internal static void QueueDesktopAction(Action action)
@@ -838,7 +875,7 @@ public sealed partial class InputEngine
         if ((mouseDown && InjectedMouseButtonsDown.Contains(1)) || (key != 0 && InjectedKeysDown.Contains(key)))
             ReleaseAll();
     }
-    static ushort ParseKey(string s) => s.ToUpperInvariant() switch { "半角/全角" => 0xF3, "無変換" => 0x1D, "変換" => 0x1C, "カタカナ" => 0x15, "PRINTSCREEN" => 0x2C, "SCROLLLOCK" => 0x91, "CTRL" => 0x11, "SHIFT" => 0x10, "ALT" => 0x12, "WIN" => 0x5B, "CAPSLOCK" => 0x14, "NUMPADENTER" => 0x0D, "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28, "ENTER" => 0x0D, "ESC" => 0x1B, "SPACE" => 0x20, "BACK" or "BACKSPACE" => 8, "DELETE" => 0x2E, _ when s.Length == 1 => ParseSingleCharacterKey(s[0]), _ => (ushort)KeyInterop.VirtualKeyFromKey(Enum.TryParse<Key>(s, true, out var k) ? k : Key.None) };
+    static ushort ParseKey(string s) => s.ToUpperInvariant() switch { "半角/全角" => 0xF3, "無変換" => 0x1D, "変換" => 0x1C, "カタカナ" => 0x15, "PRINTSCREEN" => 0x2C, "SCROLLLOCK" => 0x91, "CTRL" => 0x11, "SHIFT" => 0x10, "ALT" => 0x12, "WIN" => 0x5B, "CAPSLOCK" => 0x14, "NUMPADENTER" => 0x0D, "¥" => 0xDC, "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28, "ENTER" => 0x0D, "ESC" => 0x1B, "SPACE" => 0x20, "BACK" or "BACKSPACE" => 8, "DELETE" => 0x2E, _ when s.Length == 1 => ParseSingleCharacterKey(s[0]), _ => (ushort)KeyInterop.VirtualKeyFromKey(Enum.TryParse<Key>(s, true, out var k) ? k : Key.None) };
     static ushort ParseSingleCharacterKey(char value)
     {
         short mapped = VkKeyScan(value);

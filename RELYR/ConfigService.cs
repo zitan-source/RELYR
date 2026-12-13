@@ -309,6 +309,7 @@ public sealed class ConfigService
     static void EnsureRequiredCollections(AppConfig value)
     {
         value.Profiles ??= [];
+        value.MouseModelProfiles ??= [];
         value.InputDisabledApplications ??= [];
         value.ActionPaletteFavorites ??= [];
         value.ActionPaletteRecentActions ??= [];

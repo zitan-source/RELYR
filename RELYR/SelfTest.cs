@@ -11,6 +11,25 @@ public static class SelfTest
         var report = new VerificationReport(output);
         Action<bool, string> Check = report.Check;
         Check(new AppConfig() is { AutoSave: true, UiAnimationsEnabled: true, DetailedDiagnosticsEnabled: false, UiLanguage: LocalizationService.Japanese }, "new installations default to Japanese, auto-save and RELYR animations on, while detailed diagnostics stay opt-in");
+        Check(MouseModels.ModelKey("HID#VID_046D&PID_C539&MI_01") == "046D:C539"
+            && MouseModels.ModelKey("HID#DEV_VID&02056E_PID&018A") == "056E:018A"
+            && MouseModels.MouseInput("MouseRight+*") && MouseModels.MouseInput("MouseBack+A")
+            && InputAssignmentPolicy.IsImpulseInput("Space+HidButton/046D-C539/FF00-0001/6")
+            && MouseModels.MouseInput("HidButton/046D-C539/FF00-0001/6")
+            && MouseModels.MouseInput("MouseForward+X") && !MouseModels.MouseInput("Space+A"),
+            "mouse profiles recognize multiple vendors and route right, back and forward layers independently of keyboard layers");
+        var focusOutput = new FakeOutput();
+        var focusExecutor = new MappingExecutor(focusOutput);
+        var mappedEnter = new Mapping { Input = "Space+K", Layer = "Space", Kind = ActionKind.Key, Value = "Enter" };
+        var nativeEnter = new Mapping { Input = "Enter", Layer = "通常", LongPressKind = ActionKind.Shortcut, LongPressValue = "Win+H" };
+        focusExecutor.Execute(mappedEnter, "Space+K", out _);
+        focusExecutor.Execute(nativeEnter, "Enter", out _);
+        focusExecutor.Execute(nativeEnter, "Enter:Long", out _);
+        focusExecutor.Execute(new Mapping { Input = "Space+J", Kind = ActionKind.Shortcut, Value = "Ctrl+Enter" }, "Space+J", out _);
+        focusExecutor.Execute(new Mapping { Input = "MouseBack", Kind = ActionKind.Key, Value = "Enter" }, "MouseBack", out _);
+        Check(focusOutput.Calls.SequenceEqual(["active:Enter", "active:Enter", "neutralize:Enter", "shortcut:Win+H", "active:Ctrl+Enter", "shortcut:Enter"]),
+            "typing Enter preserves foreground focus while the configured target still applies to shortcuts and mouse mappings");
+        TestInputAuditCorrections(Check);
         string dir = VerificationPaths.CreateRunDirectory("self-test");
         try
         {
@@ -1310,6 +1329,99 @@ public static class SelfTest
         finally { try { Directory.Delete(dir, true); } catch { } }
         return report.Complete("SELF-TEST PASSED", "SELF-TEST FAILED: ");
     }
+    static void TestInputAuditCorrections(Action<bool, string> check)
+    {
+        check(new[] { "Left", "Right", "Up", "Back", "Delete", "Ctrl+X", "LeftCtrl+V" }
+                .All(value => MappingExecutor.IsFocusedEdit(ActionKind.Shortcut, value, "Space+K"))
+            && !MappingExecutor.IsFocusedEdit(ActionKind.Shortcut, "Ctrl+WheelUp", "MouseRight+WheelUp")
+            && !MappingExecutor.IsFocusedEdit(ActionKind.Shortcut, "Ctrl+Add", "Space+K"),
+            "editing stays with the focused window without changing cursor-targeted zoom");
+        check(InputEngine.IsWindowShortcut("LeftAlt+F4", WindowActionTarget.WindowUnderCursor)
+            && !InputEngine.IsWindowShortcut("LeftAlt+F4", WindowActionTarget.ActiveWindow)
+            && InputEngine.IsWindowShortcut("CloseActiveWindow", WindowActionTarget.ActiveWindow),
+            "window commands can be frozen before queueing while ordinary foreground Alt+F4 stays a shortcut");
+        var state = new AppConfig();
+        var chrome = new Profile { Name = "Chrome", AutoSwitchEnabled = true };
+        var mouse = new Profile { Name = "IST PRO" };
+        state.Profiles.AddRange([chrome, mouse]);
+        state.MouseModelProfiles["056E:018A"] = mouse.Id;
+        check(ReferenceEquals(mouse, MainWindow.ResolveMouseProfile(state, state.Profiles[0], "056E:018A"))
+            && MainWindow.ResolveMouseProfile(state, chrome, "056E:018A") == null
+            && MainWindow.ResolveMouseProfile(state, state.Profiles[0], null) == null,
+            "mouse model mappings only apply from the standard profile with a matching model");
+        bool refused = false;
+        try { InputEngine.SendShortcut("CloseActiveWindow", capturedWindow: IntPtr.Zero); }
+        catch (InvalidOperationException) { refused = true; }
+        check(refused, "a lost captured close target cannot fall back to another window");
+        check(InputEngine.IsValidRecordedEvent("¥ Down") && InputEngine.IsValidRecordedEvent("¥ Up"),
+            "the macro keyboard yen key is available independently of the system keyboard layout");
+
+        var emitted = new ConcurrentQueue<(ushort Key, bool Up)>();
+        try
+        {
+            InputEngine.KeyOutputForTest = (key, up) =>
+            {
+                emitted.Enqueue((key, up));
+                return key != 0x11;
+            };
+            bool failed = false;
+            try { InputEngine.SendShortcut("Ctrl+X"); }
+            catch (InvalidOperationException) { failed = true; }
+            check(failed && emitted.SequenceEqual([((ushort)0x11, false)]),
+                "a failed shortcut modifier prevents emission of a bare key");
+            emitted.Clear();
+            bool changedFocusRejected = false;
+            try { InputEngine.SendShortcut("Delete", capturedWindow: new IntPtr(-1), requireForeground: true); }
+            catch (InvalidOperationException) { changedFocusRejected = true; }
+            check(changedFocusRejected && emitted.IsEmpty, "queued edits are canceled after losing their original foreground window");
+
+            using var engine = new InputEngine
+            {
+                Enabled = true,
+                SpaceHoldRepeatEnabled = false,
+                NextHookForTest = (_, _, _) => IntPtr.Zero,
+                HasMapping = input => input is "Space+*" or "Space+K" or "Taskbar+Space"
+            };
+            var actions = new List<string>();
+            engine.InputReceived = input => { actions.Add(input); return true; };
+            engine.QualifyInput = input => input == "Space" ? "Taskbar+Space" : input;
+            engine.DirectKeyForTest(0x20, false);
+            engine.DirectKeyForTest(0x20, true);
+            engine.DirectKeyForTest(0x20, false);
+            engine.DirectKeyForTest(0x4B, false);
+            engine.DirectKeyForTest(0x4B, true);
+            engine.DirectKeyForTest(0x20, true);
+            check(actions.SequenceEqual(["Taskbar+Space", "Space+K"]),
+                "taskbar Space tap opens its mapped action and an intentional Space chord takes priority");
+
+            engine.QualifyInput = null;
+            engine.DirectKeyForTest(0x20, false);
+            engine.DirectKeyForTest(0x5A, false);
+            engine.DirectKeyForTest(0x20, true);
+            engine.DirectKeyForTest(0x5A, true);
+            check(SpinWait.SpinUntil(() => emitted.Count >= 3, 2000)
+                && emitted.Take(3).SequenceEqual([((ushort)0x20, false), ((ushort)0x20, true), ((ushort)0x5A, false)]),
+                "the physical unassigned key is replayed only after the pending Space");
+            SpinWait.SpinUntil(() => engine.KeyboardReplayIdleForTest(), 2000);
+            engine.HasMapping = input => input is "MouseBack+*" or "MouseBack+Space";
+            engine.DirectMouseForTest(0x20B, 1 << 16);
+            engine.DirectKeyForTest(0x20, false);
+            var sourceMouse = new IntPtr(101);
+            var otherMouse = new IntPtr(102);
+            engine.ObserveRawMouseButtonDownForTest("MouseBack", sourceMouse);
+            engine.ObserveRawMouseButtonDownForTest("MouseBack", otherMouse);
+            engine.DirectMouseForTest(0x20C, 1 << 16);
+            engine.ReconcileRawMouseButtonUpForTest("MouseBack", otherMouse);
+            bool layerSurvived = engine.HasActiveLayerStateForTest();
+            engine.ReconcileRawMouseButtonUpForTest("MouseBack", sourceMouse);
+            engine.DirectKeyForTest(0x20, true);
+            check(layerSurvived && !engine.HasActiveLayerStateForTest(),
+                "a different device releasing Back cannot release the active mouse layer");
+            engine.Enabled = false;
+        }
+        finally { InputEngine.KeyOutputForTest = null; }
+    }
+
     static bool InputEngineSmokeTest()
     {
         using var engine = new InputEngine();
@@ -1331,9 +1443,9 @@ public static class SelfTest
     {
         check(executor.Execute(new Mapping { Kind = ActionKind.Disabled }, "A", out _) && output.Calls.Count == 0, "disabled mapping");
         executor.Execute(new Mapping { Kind = ActionKind.Key, Value = "Esc" }, "A", out _);
-        check(output.Calls.Last() == "shortcut:Esc", "key replacement action");
+        check(output.Calls.Last() == "active:Esc", "key replacement action");
         executor.Execute(new Mapping { Kind = ActionKind.Shortcut, Value = "Ctrl+C" }, "A", out _);
-        check(output.Calls.Last() == "shortcut:Ctrl+C", "shortcut action");
+        check(output.Calls.Last() == "active:Ctrl+C", "shortcut action");
         executor.Execute(new Mapping { Kind = ActionKind.Text, Value = "日本語" }, "A", out _);
         check(output.Calls.Last() == "text:日本語", "Unicode text action");
         executor.Execute(new Mapping { Kind = ActionKind.Mouse, Value = "WheelUp" }, "A", out _);
@@ -1382,12 +1494,12 @@ public static class SelfTest
         check(output.Calls.Last() == "launch:sample.exe", "independent long press action kind");
         var longKindOnly = new Mapping { Input = "Q", Layer = "通常", Kind = ActionKind.None, LongPressKind = ActionKind.Launch, LongPressValue = "sample.exe" };
         executor.Execute(longKindOnly, "Q", out _);
-        check(output.Calls.Last() == "shortcut:Q", "long-kind-only mapping preserves tap");
+        check(output.Calls.Last() == "active:Q", "long-kind-only mapping preserves tap");
         executor.Execute(longKindOnly, "Q:Long", out _);
         check(output.Calls.Last() == "launch:sample.exe", "long-kind-only mapping executes hold action");
         var longOnly = new Mapping { Input = "K", Layer = "通常", Kind = ActionKind.Shortcut, Value = "", LongPressKind = ActionKind.Shortcut, LongPressValue = "Ctrl+K" };
         executor.Execute(longOnly, "K", out _);
-        check(output.Calls.Last() == "shortcut:K", "long-only mapping preserves normal tap");
+        check(output.Calls.Last() == "active:K", "long-only mapping preserves normal tap");
         executor.Execute(longOnly, "K:Long", out _);
         check(output.Calls.Last() == "shortcut:Ctrl+K", "long-only mapping executes hold action");
         check(!MainWindow.HasConfiguredLongPress(new Mapping { Kind = ActionKind.Key, Value = "Enter", LongPressKind = ActionKind.None, LongPressValue = "q" }) && MainWindow.HasConfiguredLongPress(new Mapping { LongPressKind = ActionKind.Key, LongPressValue = "q" }), "disabled stale long-press values never block normal key repeat");
@@ -1397,6 +1509,7 @@ public static class SelfTest
         public List<string> Calls { get; } = [];
         public void NeutralizeSourceKey(string input) => Calls.Add("neutralize:" + input);
         public void SendShortcut(string value) => Calls.Add("shortcut:" + value);
+        public void SendActiveWindowShortcut(string value) => Calls.Add("active:" + value);
         public void SendText(string value) => Calls.Add("text:" + value);
         public void SendMouse(string value) => Calls.Add("mouse:" + value);
         public void Launch(string value) => Calls.Add("launch:" + value);
